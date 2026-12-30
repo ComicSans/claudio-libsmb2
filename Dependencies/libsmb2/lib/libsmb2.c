@@ -102,6 +102,7 @@
 #include "libsmb2.h"
 #include "libsmb2-raw.h"
 #include "libsmb2-private.h"
+#include "smb2-security.h"
 #include "smb2-signing.h"
 #include "portable-endian.h"
 #include "ntlmssp.h"
@@ -123,11 +124,6 @@
 static const char SMBSigningKey[] = "SMBSigningKey";
 static const char SMBC2SCipherKey[] = "SMBC2SCipherKey";
 static const char SMBS2CCipherKey[] = "SMBS2CCipherKey";
-static const char SMB2AESCMAC[] = "SMB2AESCMAC";
-static const char SmbSign[] = "SmbSign";
-static const char SMB2AESCCM[] = "SMB2AESCCM";
-static const char ServerOut[] = "ServerOut";
-static const char ServerIn[] = "ServerIn ";
 /* The following strings will be used for deriving other keys */
 #if 0
 static const char SMB2APP[] = "SMB2APP";
@@ -623,29 +619,7 @@ static void smb2_create_signing_key(struct smb2_context *smb2)
                 memcpy(smb2->signing_key,
                        smb2->session_key,
                        MIN(smb2->session_key_size, SMB2_KEY_SIZE));
-        } else if (smb2->dialect <= SMB2_VERSION_0302) {
-                smb2_derive_key(smb2->session_key,
-                                smb2->session_key_size,
-                                SMB2AESCMAC,
-                                sizeof(SMB2AESCMAC),
-                                SmbSign,
-                                sizeof(SmbSign),
-                                smb2->signing_key);
-                smb2_derive_key(smb2->session_key,
-                                smb2->session_key_size,
-                                SMB2AESCCM,
-                                sizeof(SMB2AESCCM),
-                                ServerIn,
-                                sizeof(ServerIn),
-                                smb2->serverin_key);
-                smb2_derive_key(smb2->session_key,
-                                smb2->session_key_size,
-                                SMB2AESCCM,
-                                sizeof(SMB2AESCCM),
-                                ServerOut,
-                                sizeof(ServerOut),
-                                smb2->serverout_key);
-        } else if (smb2->dialect > SMB2_VERSION_0302) {
+        } else if (smb2->dialect == SMB2_VERSION_0311) {
                 smb2_derive_key(smb2->session_key,
                                 smb2->session_key_size,
                                 SMBSigningKey,
@@ -698,6 +672,18 @@ session_setup_cb(struct smb2_context *smb2, int status,
                                 status, nterror_to_str(status));
                 c_data->cb(smb2, -nterror_to_errno(status), NULL,
                                 c_data->cb_data);
+                free_c_data(smb2, c_data);
+                return;
+        }
+
+        /* LOCAL PATCH (section 8): a guest has no key to encrypt with. */
+        if (smb2->seal_forced &&
+            (rep->session_flags & (SMB2_SESSION_FLAG_IS_GUEST |
+                                   SMB2_SESSION_FLAG_IS_NULL))) {
+                smb2->rejection = SMB2_REJECTION_USE_SMB2;
+                smb2_close_context(smb2);
+                smb2_set_error(smb2, "Guest sessions cannot be encrypted");
+                c_data->cb(smb2, -EPROTONOSUPPORT, NULL, c_data->cb_data);
                 free_c_data(smb2, c_data);
                 return;
         }
@@ -759,7 +745,13 @@ session_setup_cb(struct smb2_context *smb2, int status,
 
                 smb2_create_signing_key(smb2);
 
-                if (smb2->hdr.flags & SMB2_FLAGS_SIGNED) {
+                /* LOCAL PATCH (section 8): without GMAC the signature cannot
+                 * be checked. The connection is then encrypted with keys
+                 * derived from the pre-authentication hash, and unencrypted
+                 * replies are refused (socket.c). */
+                if ((smb2->hdr.flags & SMB2_FLAGS_SIGNED) &&
+                    !(smb2->seal && smb2->dialect == SMB2_VERSION_0311 &&
+                      smb2->signing_algorithm != SMB2_SIGNING_AES_128_GMAC)) {
                         uint8_t signature[16] _U_;
 
                         memcpy(&signature[0], &smb2->in.iov[1].buf[48], 16);
@@ -887,17 +879,32 @@ negotiate_cb(struct smb2_context *smb2, int status,
         smb2->max_write_size    = rep->max_write_size;
         smb2->dialect           = rep->dialect_revision;
         smb2->cypher            = rep->cypher;
+        smb2->signing_algorithm = rep->signing_algorithm;
 
-        if (smb2->seal && (smb2->dialect == SMB2_VERSION_0300 ||
-                           smb2->dialect == SMB2_VERSION_0302)) {
-                if(!(rep->capabilities & SMB2_GLOBAL_CAP_ENCRYPTION)) {
-                        smb2_set_error(smb2, "Encryption requested but server "
-                                       "does not support encryption.");
-                        smb2_close_context(smb2);
-                        c_data->cb(smb2, -ENOMEM, NULL, c_data->cb_data);
-                        free_c_data(smb2, c_data);
-                        return;
-                }
+        /* LOCAL PATCH (Vendor/AMSMB2.patch section 8, claudio-app T-1573). */
+        switch (smb2_security_for(smb2->dialect, smb2->cypher,
+                                  smb2->signing_algorithm, smb2->seal)) {
+        case SMB2_SECURITY_AS_REQUESTED:
+                break;
+        case SMB2_SECURITY_ENCRYPT_ALL:
+                smb2->seal_forced = !smb2->seal;
+                smb2->seal = 1;
+                break;
+        case SMB2_SECURITY_USE_SMB2:
+                smb2->rejection = SMB2_REJECTION_USE_SMB2;
+                smb2_close_context(smb2);
+                smb2_set_error(smb2, "Server offers neither AES-GCM nor "
+                               "AES-GMAC for SMB 3.1.1");
+                c_data->cb(smb2, -EPROTONOSUPPORT, NULL, c_data->cb_data);
+                free_c_data(smb2, c_data);
+                return;
+        case SMB2_SECURITY_NO_ENCRYPTION:
+                smb2->rejection = SMB2_REJECTION_NO_ENCRYPTION;
+                smb2_close_context(smb2);
+                smb2_set_error(smb2, "Encryption needs SMB 3.1.1 with AES-GCM");
+                c_data->cb(smb2, -EPROTONOSUPPORT, NULL, c_data->cb_data);
+                free_c_data(smb2, c_data);
+                return;
         }
 
         if (smb2->sign &&
@@ -992,6 +999,12 @@ connect_cb(struct smb2_context *smb2, int status,
                 return;
         }
 
+        smb2->rejection = SMB2_REJECTION_NONE;
+        if (smb2->seal_forced) {
+                smb2->seal_forced = 0;
+                smb2->seal = 0;
+        }
+
         memset(&req, 0, sizeof(struct smb2_negotiate_request));
         req.capabilities = SMB2_GLOBAL_CAP_LARGE_MTU;
         if (smb2->version == SMB2_VERSION_ANY  ||
@@ -1004,12 +1017,12 @@ connect_cb(struct smb2_context *smb2, int status,
         req.security_mode = smb2->security_mode;
         switch (smb2->version) {
         case SMB2_VERSION_ANY:
-                req.dialect_count = 5;
+                /* LOCAL PATCH (section 8): no 3.0 and 3.0.2, they need
+                 * AES-CCM and AES-CMAC. */
+                req.dialect_count = 3;
                 req.dialects[0] = SMB2_VERSION_0202;
                 req.dialects[1] = SMB2_VERSION_0210;
-                req.dialects[2] = SMB2_VERSION_0300;
-                req.dialects[3] = SMB2_VERSION_0302;
-                req.dialects[4] = SMB2_VERSION_0311;
+                req.dialects[2] = SMB2_VERSION_0311;
                 break;
         case SMB2_VERSION_ANY2:
                 req.dialect_count = 2;
@@ -1017,10 +1030,8 @@ connect_cb(struct smb2_context *smb2, int status,
                 req.dialects[1] = SMB2_VERSION_0210;
                 break;
         case SMB2_VERSION_ANY3:
-                req.dialect_count = 3;
-                req.dialects[0] = SMB2_VERSION_0300;
-                req.dialects[1] = SMB2_VERSION_0302;
-                req.dialects[2] = SMB2_VERSION_0311;
+                req.dialect_count = 1;
+                req.dialects[0] = SMB2_VERSION_0311;
                 break;
         case SMB2_VERSION_0202:
         case SMB2_VERSION_0210:

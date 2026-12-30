@@ -57,7 +57,7 @@
 
 #include "portable-endian.h"
 
-#include "aes128ccm.h"
+#include "smb2-aead.h"
 #include "slist.h"
 #include "smb2.h"
 #include "libsmb2.h"
@@ -75,6 +75,7 @@ smb3_encrypt_pdu(struct smb2_context *smb2,
         uint32_t spl, u32;
         int i;
         uint16_t u16;
+        uint64_t nonce;
 
         if (!smb2->seal) {
                 return 0;
@@ -96,12 +97,14 @@ smb3_encrypt_pdu(struct smb2_context *smb2,
         }
 
         memcpy(&pdu->crypt[0], xfer, 4);
-        for (i = 20; i < 31; i++) {
-                pdu->crypt[i] = random()&0xff;
-        }
+        /* LOCAL PATCH (Vendor/AMSMB2.patch section 8, claudio-app T-1573): a
+         * GCM nonce must never repeat under a key, so it counts instead of
+         * coming from random(). 8 of its 12 bytes are used, the rest is 0. */
+        nonce = htole64(smb2->seal_nonce++);
+        memcpy(&pdu->crypt[20], &nonce, 8);
         u32 = htole32(spl - 52);
         memcpy(&pdu->crypt[36], &u32, 4);
-        u16 = htole16(SMB_ENCRYPTION_AES128_CCM);
+        u16 = htole16(1); /* Flags: encrypted */
         memcpy(&pdu->crypt[42], &u16, 2);
         memcpy(&pdu->crypt[44], &smb2->session_id, 8);
 
@@ -114,11 +117,16 @@ smb3_encrypt_pdu(struct smb2_context *smb2,
                 }
         }
 
-        aes128ccm_encrypt(smb2->serverin_key,
-                          &pdu->crypt[20], 11,
-                          &pdu->crypt[20], 32,
-                          &pdu->crypt[52], spl - 52,
-                          &pdu->crypt[4], 16);
+        if (smb2_aes_gcm_encrypt(smb2->serverin_key,
+                                 &pdu->crypt[20],
+                                 &pdu->crypt[20], 32,
+                                 &pdu->crypt[52], spl - 52,
+                                 &pdu->crypt[4]) != 0) {
+                free(pdu->crypt);
+                pdu->crypt = NULL;
+                pdu->seal = 0;
+                return -1;
+        }
         pdu->crypt_len = spl;
 
         return 0;
@@ -129,12 +137,12 @@ smb3_decrypt_pdu(struct smb2_context *smb2)
 {
         int rc;
 
-        if (aes128ccm_decrypt(smb2->serverout_key,
-                              &smb2->in.iov[smb2->in.niov - 2].buf[20], 11,
-                              &smb2->in.iov[smb2->in.niov - 2].buf[20], 32,
-                              &smb2->in.iov[smb2->in.niov - 1].buf[0],
-                              smb2->in.iov[smb2->in.niov - 1].len,
-                              &smb2->in.iov[smb2->in.niov - 2].buf[4], 16)) {
+        if (smb2_aes_gcm_decrypt(smb2->serverout_key,
+                                 &smb2->in.iov[smb2->in.niov - 2].buf[20],
+                                 &smb2->in.iov[smb2->in.niov - 2].buf[20], 32,
+                                 &smb2->in.iov[smb2->in.niov - 1].buf[0],
+                                 smb2->in.iov[smb2->in.niov - 1].len,
+                                 &smb2->in.iov[smb2->in.niov - 2].buf[4])) {
                 smb2_set_error(smb2, "Failed to decrypt PDU");
                 return -1;
         }

@@ -107,6 +107,9 @@ enum smb2_command {
 #define SMB2_ENCRYPTION_AES_128_CCM        0x0001
 #define SMB2_ENCRYPTION_AES_128_GCM        0x0002
 
+/* LOCAL PATCH (Vendor/AMSMB2.patch section 8, claudio-app T-1573). */
+#define SMB2_SIGNING_AES_128_GMAC          0x0002
+
 #define SMB2_NEGOTIATE_MAX_DIALECTS 10
 
 #define SMB2_NEGOTIATE_REQUEST_SIZE 36
@@ -130,6 +133,7 @@ struct smb2_negotiate_reply {
         uint16_t security_mode;
         uint16_t dialect_revision;
         uint16_t cypher;
+        uint16_t signing_algorithm;
         smb2_guid server_guid;
         uint32_t capabilities;
         uint32_t max_transact_size;

@@ -686,7 +686,17 @@ smb2_queue_pdu(struct smb2_context *smb2, struct smb2_pdu *pdu)
                 }
         }
 
-        smb3_encrypt_pdu(smb2, pdu);
+        /* LOCAL PATCH (section 8): never send in clear what should be
+         * encrypted. */
+        if (smb3_encrypt_pdu(smb2, pdu) < 0) {
+                smb2_set_error(smb2, "Failed to encrypt PDU");
+                if (pdu->cb) {
+                        pdu->cb(smb2, SMB2_STATUS_NO_MEMORY, NULL,
+                                pdu->cb_data);
+                }
+                smb2_free_pdu(smb2, pdu);
+                return;
+        }
 
         smb2_add_to_outqueue(smb2, pdu);
 }

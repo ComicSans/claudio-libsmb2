@@ -94,7 +94,7 @@ smb2_encode_encryption_context(struct smb2_context *smb2, struct smb2_pdu *pdu)
         int len, data_len;
         struct smb2_iovec *iov;
 
-        data_len = PAD_TO_64BIT(4);
+        data_len = 4; /* CipherCount and one cipher */
         len = 8 + data_len;
         len = PAD_TO_64BIT(len);
         buf = malloc(len);
@@ -108,7 +108,30 @@ smb2_encode_encryption_context(struct smb2_context *smb2, struct smb2_pdu *pdu)
         smb2_set_uint16(iov, 0, SMB2_ENCRYPTION_CAP);
         smb2_set_uint16(iov, 2, data_len);
         smb2_set_uint16(iov, 8, 1);
-        smb2_set_uint16(iov, 10, SMB2_ENCRYPTION_AES_128_CCM);
+        smb2_set_uint16(iov, 10, SMB2_ENCRYPTION_AES_128_GCM);
+
+        return 0;
+}
+
+/* LOCAL PATCH (Vendor/AMSMB2.patch section 8, claudio-app T-1573). */
+static int
+smb2_encode_signing_context(struct smb2_context *smb2, struct smb2_pdu *pdu)
+{
+        uint8_t *buf;
+        int len = PAD_TO_64BIT(8 + 4);
+        struct smb2_iovec *iov;
+
+        buf = calloc(len, 1);
+        if (buf == NULL) {
+                smb2_set_error(smb2, "Failed to allocate signing context");
+                return -1;
+        }
+
+        iov = smb2_add_iovector(smb2, &pdu->out, buf, len, free);
+        smb2_set_uint16(iov, 0, SMB2_SIGNING_CAP);
+        smb2_set_uint16(iov, 2, 4);
+        smb2_set_uint16(iov, 8, 1);
+        smb2_set_uint16(iov, 10, SMB2_SIGNING_AES_128_GMAC);
 
         return 0;
 }
@@ -152,6 +175,11 @@ smb2_encode_negotiate_request(struct smb2_context *smb2,
                 req->negotiate_context_count++;
 
                 if (smb2_encode_encryption_context(smb2, pdu)) {
+                        return -1;
+                }
+                req->negotiate_context_count++;
+
+                if (smb2_encode_signing_context(smb2, pdu)) {
                         return -1;
                 }
                 req->negotiate_context_count++;
@@ -304,13 +332,15 @@ smb2_cmd_negotiate_reply_async(struct smb2_context *smb2,
 #define IOV_OFFSET (rep->security_buffer_offset - SMB2_HEADER_SIZE - \
                     (SMB2_NEGOTIATE_REPLY_SIZE & 0xfffe))
 
+/* LOCAL PATCH (Vendor/AMSMB2.patch section 8, claudio-app T-1573): the chosen
+ * algorithm follows the count, upstream read the count. */
 static int
 smb2_parse_encryption_context(struct smb2_context *smb2,
                               struct smb2_negotiate_reply *rep,
                               struct smb2_iovec *iov,
                               int offset)
 {
-        smb2_get_uint16(iov, offset, &rep->cypher);
+        smb2_get_uint16(iov, offset + 2, &rep->cypher);
         return 0;
 }
 
@@ -340,6 +370,9 @@ smb2_parse_negotiate_contexts(struct smb2_context *smb2,
                         }
                         break;
                 case SMB2_SIGNING_CAP:
+                        smb2_get_uint16(iov, offset + 10,
+                                        &rep->signing_algorithm);
+                        break;
                 case SMB2_COMPRESSION_CAP:
                 case SMB2_NETNAME_NEGOTIATE_CONTEXT_ID:
                 case SMB2_TRANSPORT_CAP:
@@ -374,7 +407,7 @@ smb2_process_negotiate_fixed(struct smb2_context *smb2,
                 return -1;
         }
 
-        rep = malloc(sizeof(*rep));
+        rep = calloc(1, sizeof(*rep));
         if (rep == NULL) {
                 smb2_set_error(smb2, "Failed to allocate negotiate reply");
                 return -1;

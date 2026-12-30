@@ -59,109 +59,11 @@
 
 #include "smb2-signing.h"
 
-#define EBC 1
-#define CBC 1
-
-#include "aes.h"
 #include "sha.h"
 #include "sha-private.h"
+#include "smb2-aead.h"
 
-#define AES128_KEY_LEN     16
 #define AES_BLOCK_SIZE     16
-
-static
-int aes_cmac_shift_left(uint8_t data[AES128_KEY_LEN])
-{
-        int i = 0;
-        int cin = 0;
-        int cout = 0;
-
-        for (i = AES128_KEY_LEN - 1; i >= 0; i--) {
-            cout = ((int) data[i] & 0x80) >> 7;
-            data[i] = (data[i] << 1) | cin;
-            cin = cout;
-        }
-
-        return cout;
-}
-
-static
-void aes_cmac_xor(
-    uint8_t data[AES128_KEY_LEN],
-    const uint8_t value[AES128_KEY_LEN]
-    )
-{
-        int i = 0;
-
-        for (i = 0; i < AES128_KEY_LEN; i++) {
-            data[i] ^= value[i];
-        }
-}
-
-static
-void aes_cmac_sub_keys(
-    uint8_t key[AES128_KEY_LEN],
-    uint8_t sub_key1[AES128_KEY_LEN],
-    uint8_t sub_key2[AES128_KEY_LEN]
-    )
-{
-        uint8_t zero[AES128_KEY_LEN] = {0};
-        static const uint8_t rb[AES128_KEY_LEN] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x87};
-
-        AES128_ECB_encrypt(zero, key, sub_key1);
-        if (aes_cmac_shift_left(sub_key1)) {
-                aes_cmac_xor(sub_key1, rb);
-        }
-
-        memcpy(sub_key2, sub_key1, AES128_KEY_LEN);
-
-        if (aes_cmac_shift_left(sub_key2)) {
-                aes_cmac_xor(sub_key2, rb);
-        }
-}
-
-void smb3_aes_cmac_128(uint8_t key[AES128_KEY_LEN],
-                   uint8_t * msg,
-                   uint64_t msg_len,
-                   uint8_t mac[AES128_KEY_LEN]
-                  )
-{
-        uint8_t sub_key1[AES128_KEY_LEN] = {0};
-        uint8_t sub_key2[AES128_KEY_LEN] = {0};
-        uint8_t scratch[AES128_KEY_LEN] = {0};
-        uint64_t n = (msg_len + AES128_KEY_LEN - 1) / AES128_KEY_LEN;
-        uint64_t rem = msg_len % AES128_KEY_LEN;
-        uint64_t i = 0;
-        int is_last_block_complete = n != 0 && rem == 0;
-
-        if (n == 0) {
-                n = 1;
-        }
-
-        aes_cmac_sub_keys(key, sub_key1, sub_key2);
-
-        memset(mac, 0, AES128_KEY_LEN);
-
-        for (i = 0; i < n - 1; i++) {
-                aes_cmac_xor(mac, &msg[i*AES128_KEY_LEN]);
-                AES128_ECB_encrypt(mac, key, scratch);
-                memcpy(mac, scratch, AES128_KEY_LEN);
-        }
-
-        if (is_last_block_complete) {
-                memcpy(scratch, &msg[i*AES128_KEY_LEN], AES128_KEY_LEN);
-                aes_cmac_xor(scratch, sub_key1);
-        } else {
-                memcpy(scratch, &msg[i*AES128_KEY_LEN], (size_t)rem);
-                scratch[rem] = 0x80;
-                memset(&scratch[rem + 1], 0, AES128_KEY_LEN - ((size_t)rem + 1));
-                aes_cmac_xor(scratch, sub_key2);
-        }
-
-        aes_cmac_xor(mac, scratch);
-        AES128_ECB_encrypt(mac, key, scratch);
-        memcpy(mac, scratch, AES128_KEY_LEN);
-}
 
 int
 smb2_calc_signature(struct smb2_context *smb2, uint8_t *signature,
@@ -172,11 +74,29 @@ smb2_calc_signature(struct smb2_context *smb2, uint8_t *signature,
         memset(iov[0].buf + 48, 0, 16);
 
         if (smb2->dialect > SMB2_VERSION_0210) {
+                /* LOCAL PATCH (Vendor/AMSMB2.patch section 8, claudio-app
+                 * T-1573): AES-GMAC instead of AES-CMAC (MS-SMB2 3.1.4.1).
+                 * The nonce is the message id, then the sender and whether it
+                 * is a CANCEL. */
+                uint8_t nonce[12] = {0};
+                uint32_t flags = 0;
+                uint16_t command = 0;
                 size_t i = 0;
                 size_t len = 0, offset = 0;
                 uint8_t aes_mac[AES_BLOCK_SIZE];
                 /* combine the buffers into one */
                 uint8_t *msg = NULL;
+
+                if (smb2->signing_algorithm != SMB2_SIGNING_AES_128_GMAC) {
+                        smb2_set_error(smb2, "No signing algorithm for this "
+                                       "dialect");
+                        return -1;
+                }
+                smb2_get_uint16(&iov[0], 12, &command);
+                smb2_get_uint32(&iov[0], 16, &flags);
+                memcpy(nonce, iov[0].buf + 24, 8);
+                nonce[8] = ((flags & SMB2_FLAGS_SERVER_TO_REDIR) ? 1 : 0) |
+                           (command == SMB2_CANCEL ? 2 : 0);
 
                 for (i=0; i < niov; i++) {
                         len += iov[i].len;
@@ -192,7 +112,12 @@ smb2_calc_signature(struct smb2_context *smb2, uint8_t *signature,
                         memcpy(msg + offset, iov[i].buf, iov[i].len);
                         offset += iov[i].len;
                 }
-                smb3_aes_cmac_128(smb2->signing_key, msg, offset, aes_mac);
+                if (smb2_aes_gmac(smb2->signing_key, nonce, msg,
+                                  (ptrdiff_t)offset, aes_mac) != 0) {
+                        free(msg);
+                        smb2_set_error(smb2, "AES-GMAC failed");
+                        return -1;
+                }
                 free(msg);
                 memcpy(&signature[0], aes_mac, SMB2_SIGNATURE_SIZE);
         } else {

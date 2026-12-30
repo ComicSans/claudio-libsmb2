@@ -412,6 +412,12 @@ read_more_data:
         case SMB2_RECV_HEADER:
                 if (!memcmp(smb2->in.iov[smb2->in.niov - 1].buf, smb3tfrm, 4)) {
                         smb2->in.iov[smb2->in.niov - 1].len = 52;
+                        /* LOCAL PATCH (section 8): the length comes from the
+                         * server. */
+                        if (smb2->spl < 52 + SMB2_HEADER_SIZE) {
+                                smb2_set_error(smb2, "Encrypted PDU too short");
+                                return -1;
+                        }
                         len = smb2->spl - 52;
                         smb2->in.total_size -= 12;
                         smb2_add_iovector(smb2, &smb2->in,
@@ -460,6 +466,18 @@ read_more_data:
                         smb2->pdu = smb2->next_pdu;
                         smb2->next_pdu = NULL;
                         return 0;
+                }
+                /* LOCAL PATCH (Vendor/AMSMB2.patch section 8, claudio-app
+                 * T-1573): a request sent encrypted takes no reply in clear.
+                 * The request decides, never the command the reply names. */
+                if (!smb2_is_server(smb2) && smb2->seal && !smb2->enc) {
+                        struct smb2_pdu *req = smb2_find_pdu(smb2,
+                                                        smb2->hdr.message_id);
+                        if (req == NULL || req->seal) {
+                                smb2_set_error(smb2, "Unencrypted reply on an "
+                                               "encrypted session");
+                                return -1;
+                        }
                 }
                 /* Record the offset for the start of payload data. */
                 smb2->payload_offset = smb2->in.num_done;
@@ -724,9 +742,25 @@ read_more_data:
          * setup has completed, so we can not yet verify the signature
          * of the final leg of session setup.
          */
+        /* LOCAL PATCH (section 8): with signing on, a reply without signature
+         * is refused. MS-SMB2 3.2.5.1.3 excepts decrypted messages and oplock
+         * break notifications; interim PENDING replies returned above, and
+         * NEGOTIATE and SESSION_SETUP come before there is a key. As above
+         * the request decides which command this is. */
+        if (!smb2_is_server(smb2) && smb2->sign && !smb2->enc &&
+            !(smb2->hdr.flags & SMB2_FLAGS_SIGNED) &&
+            pdu->header.command != SMB2_NEGOTIATE &&
+            pdu->header.command != SMB2_SESSION_SETUP &&
+            !(pdu->header.command == SMB2_OPLOCK_BREAK &&
+              smb2->hdr.message_id == 0xffffffffffffffffULL)) {
+                smb2_set_error(smb2, "Unsigned reply on a signed session");
+                return -1;
+        }
+
         if (smb2->sign &&
             (smb2->hdr.flags & SMB2_FLAGS_SIGNED) &&
-            (smb2->hdr.command != SMB2_SESSION_SETUP) ) {
+            (smb2_is_server(smb2) ? smb2->hdr.command
+                                  : pdu->header.command) != SMB2_SESSION_SETUP) {
                 uint8_t signature[16] _U_;
                 memcpy(&signature[0], &smb2->in.iov[1 + iov_offset].buf[48], 16);
                 if (smb2_calc_signature(smb2, &smb2->in.iov[1 + iov_offset].buf[48],

@@ -20,6 +20,9 @@ final class SMB2Client: CustomDebugStringConvertible, CustomReflectable, @unchec
     /// `deinit` has destroyed the context; entries whose late reply already
     /// arrived are dropped earlier (`pruneFinishedAbandonedRequests`).
     fileprivate var abandonedRequests: [AbandonedRequest] = []
+    /// LOCAL PATCH (Vendor/AMSMB2.patch section 8, claudio-app T-1573): what
+    /// libsmb2 knew when `service` destroyed the context.
+    private var destroyedState: (rejection: Int32, dialect: UInt16, status: UInt32)?
 
     init(timeout: TimeInterval) throws {
         self.context = try smb2_init_context().unwrap()
@@ -218,6 +221,7 @@ extension SMB2Client {
             // LOCAL PATCH (Vendor/AMSMB2.patch section 6, claudio-app T-1356):
             // the server's status dies with the context.
             let status = UInt32(bitPattern: smb2_get_nterror(context))
+            destroyedState = connectState
             smb2_destroy_context(context)
             context = nil
             do {
@@ -234,6 +238,44 @@ extension SMB2Client {
 // MARK: Connectivity
 
 extension SMB2Client {
+    /// LOCAL PATCH (Vendor/AMSMB2.patch section 8, claudio-app T-1573).
+    private var connectState: (rejection: Int32, dialect: UInt16, status: UInt32) {
+        guard let context else { return destroyedState ?? (0, 0, 0) }
+        return (
+            smb2_get_rejection(context),
+            context.pointee.dialect,
+            UInt32(bitPattern: smb2_get_nterror(context))
+        )
+    }
+
+    /// The failed connect has to be repeated with SMB 2.x.
+    var requiresSMB2Dialect: Bool {
+        connectState.rejection == SMB2_REJECTION_USE_SMB2
+    }
+
+    /// Adds `userInfo["SMB2Unsupported"]` to a failed connect that the app's
+    /// limit to AES-GCM/GMAC explains: encryption the server cannot do with
+    /// them, or (below 3.1.1) a refusal as an encrypting server gives it.
+    func markingUnsupported(_ error: any Error) -> any Error {
+        let state = connectState
+        let status = (error as NSError).userInfo["SMB2NTStatus"] as? UInt32 ?? state.status
+        let unsupported = state.rejection == SMB2_REJECTION_NO_ENCRYPTION
+            || status == SMB2_STATUS_NOT_SUPPORTED
+            || (status == SMB2_STATUS_ACCESS_DENIED && state.dialect > 0 && state.dialect < 0x0311)
+        guard unsupported else { return error }
+        var userInfo = (error as NSError).userInfo
+        userInfo["SMB2Unsupported"] = true
+        userInfo["SMB2NTStatus"] = status
+        return POSIXError((error as? POSIXError)?.code ?? .EPROTONOSUPPORT, userInfo: userInfo)
+    }
+
+    /// Offers only SMB 2.02 and 2.10 on the next connect.
+    func limitToSMB2() {
+        try? withThreadSafeContext { context in
+            smb2_set_version(context, SMB2_VERSION_ANY2)
+        }
+    }
+
     func connect(server: String, share: String, user: String) throws {
         try async_await { context, cbPtr -> Int32 in
             smb2_connect_share_async(

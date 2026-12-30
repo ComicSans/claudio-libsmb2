@@ -185,6 +185,11 @@ struct smb2_context {
         uint8_t serverout_key[SMB2_KEY_SIZE];
         uint8_t salt[SMB2_SALT_SIZE];
         uint16_t cypher;
+        /* LOCAL PATCH (Vendor/AMSMB2.patch section 8, claudio-app T-1573). */
+        uint16_t signing_algorithm;
+        uint64_t seal_nonce;
+        uint8_t seal_forced;
+        uint8_t rejection;
         uint8_t preauthhash[SMB2_PREAUTH_HASH_SIZE];
 
 

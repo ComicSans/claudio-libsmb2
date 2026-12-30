@@ -307,6 +307,15 @@ enum smb2_negotiate_version {
 
 #define SMB2_VERSION_WILDCARD 0x02FF
 
+/* LOCAL PATCH (Vendor/AMSMB2.patch section 8, claudio-app T-1573): why the
+ * last connect was given up for lack of AES-GCM/GMAC. */
+#define SMB2_REJECTION_NONE            0
+/* Connect again with SMB2_VERSION_ANY2. */
+#define SMB2_REJECTION_USE_SMB2        1
+/* Encryption was asked for, the server cannot do it with AES-GCM on 3.1.1. */
+#define SMB2_REJECTION_NO_ENCRYPTION   2
+int smb2_get_rejection(struct smb2_context *smb2);
+
 void smb2_set_version(struct smb2_context *smb2,
                       enum smb2_negotiate_version version);
 

@@ -704,6 +704,11 @@ void *smb2_get_opaque(struct smb2_context *smb2)
         return smb2->opaque;
 }
 
+int smb2_get_rejection(struct smb2_context *smb2)
+{
+        return smb2->rejection;
+}
+
 void smb2_set_seal(struct smb2_context *smb2, int val)
 {
         smb2->seal = val;

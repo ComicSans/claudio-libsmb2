@@ -19,8 +19,17 @@ let package = Package(
     ],
     dependencies: [],
     targets: [
+        // Lokale Abweichung (claudio-app T-1573): AES-GCM/GMAC über CryptoKit
+        // für libsmb2, siehe docs/technik/VENDORING.md, AMSMB2.
+        .target(
+            name: "SMB2Crypto",
+            path: "SMB2Crypto"
+        ),
         .target(
             name: "libsmb2",
+            dependencies: [
+                "SMB2Crypto",
+            ],
             path: "Dependencies/libsmb2",
             exclude: [
                 "lib/CMakeLists.txt",
@@ -77,6 +86,7 @@ let package = Package(
             cSettings: [
                 .headerSearchPath("../Dependencies/libsmb2/include"),
                 .headerSearchPath("../Dependencies/libsmb2/include/apple"),
+                .headerSearchPath("../Dependencies/libsmb2/include/smb2"),
                 .headerSearchPath("../Dependencies/libsmb2/lib"),
                 .define("_U_", to: "__attribute__((unused))"),
                 .define("HAVE_CONFIG_H", to: "1"),

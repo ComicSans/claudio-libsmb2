@@ -1431,12 +1431,26 @@ extension SMB2Manager {
         client.timeout = _timeout
     }
 
+    // LOCAL PATCH (Vendor/AMSMB2.patch section 8, claudio-app T-1573): a server
+    // without AES-GCM/GMAC is connected a second time with SMB 2.x.
     private func connect(shareName: String, encrypted: Bool) throws -> SMB2Client {
-        let client = try SMB2Client(timeout: _timeout)
+        var client = try SMB2Client(timeout: _timeout)
         self.client = client
         initClient(client, encrypted: encrypted)
         let server = url.host! + (url.port.map { ":\($0)" } ?? "")
-        try client.connect(server: server, share: shareName, user: _user)
+        do {
+            do {
+                try client.connect(server: server, share: shareName, user: _user)
+            } catch where client.requiresSMB2Dialect {
+                client = try SMB2Client(timeout: _timeout)
+                self.client = client
+                initClient(client, encrypted: encrypted)
+                client.limitToSMB2()
+                try client.connect(server: server, share: shareName, user: _user)
+            }
+        } catch {
+            throw client.markingUnsupported(error)
+        }
         return client
     }
 
@@ -1822,5 +1836,13 @@ extension SMB2Manager {
     /// can dispatch onto the manager's private operation queue.
     fileprivate func enqueueStreamRead(_ closure: @Sendable @escaping () -> Void) {
         queue(closure)
+    }
+}
+
+// LOCAL PATCH (Vendor/AMSMB2.patch section 8, claudio-app T-1573): for
+// AMSMB2ClampTests/SMBServerVariantTests.
+extension SMB2Manager {
+    var negotiated: (dialect: UInt16, encrypted: Bool)? {
+        client?.context.map { ($0.pointee.dialect, $0.pointee.seal != 0) }
     }
 }
