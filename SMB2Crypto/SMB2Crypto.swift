@@ -5,6 +5,9 @@
 //  upstream. libsmb2 is C and calls these through `lib/smb2-aead.h`; iOS has no
 //  public C interface for GCM. The app ships no cipher of its own.
 //
+//  The functions must stay `public`: an internal `@_cdecl` function is a
+//  private symbol in Release builds, and libsmb2 no longer links.
+//
 
 import CryptoKit
 import Foundation
@@ -23,7 +26,7 @@ private func gcmNonce(_ nonce: UnsafePointer<UInt8>) throws -> AES.GCM.Nonce {
 
 /// Encrypts `data` in place and writes the tag. 0 on success.
 @_cdecl("smb2_aes_gcm_encrypt")
-func smb2AESGCMEncrypt(
+public func smb2AESGCMEncrypt(
     _ key: UnsafePointer<UInt8>, _ nonce: UnsafePointer<UInt8>,
     _ aad: UnsafePointer<UInt8>, _ aadLength: Int,
     _ data: UnsafeMutablePointer<UInt8>, _ length: Int,
@@ -47,7 +50,7 @@ func smb2AESGCMEncrypt(
 /// Decrypts `data` in place. Non-zero, leaving `data` untouched, if the tag
 /// does not match.
 @_cdecl("smb2_aes_gcm_decrypt")
-func smb2AESGCMDecrypt(
+public func smb2AESGCMDecrypt(
     _ key: UnsafePointer<UInt8>, _ nonce: UnsafePointer<UInt8>,
     _ aad: UnsafePointer<UInt8>, _ aadLength: Int,
     _ data: UnsafeMutablePointer<UInt8>, _ length: Int,
@@ -72,7 +75,7 @@ func smb2AESGCMDecrypt(
 
 /// GMAC: the GCM tag over `message` as additional data, without plaintext.
 @_cdecl("smb2_aes_gmac")
-func smb2AESGMAC(
+public func smb2AESGMAC(
     _ key: UnsafePointer<UInt8>, _ nonce: UnsafePointer<UInt8>,
     _ message: UnsafePointer<UInt8>, _ length: Int,
     _ mac: UnsafeMutablePointer<UInt8>
